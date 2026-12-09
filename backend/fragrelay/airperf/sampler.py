@@ -19,16 +19,31 @@ def record_sample(
 ) -> dict[str, Any]:
     within = 1 if sample_ms <= threshold_ms else 0
     with db.transaction() as conn:
-        rid = db.execute(
-            conn,
-            """
-            INSERT INTO air_latency_board(session_id, gateway_id, sample_ms, threshold_ms, within_budget, note)
-            VALUES (?,?,?,?,?,?)
-            """,
-            (session_id, gateway_id, sample_ms, threshold_ms, within, note),
-        )
-        row = db.fetch_one(conn, "SELECT * FROM air_latency_board WHERE id=?", (rid,))
-        return db.row_to_dict(row) or {}
+        return record_sample_on_conn(conn, gateway_id, sample_ms, session_id, threshold_ms, note, within)
+
+
+def record_sample_on_conn(
+    conn: sqlite3.Connection,
+    gateway_id: int,
+    sample_ms: float,
+    session_id: int | None = None,
+    threshold_ms: float = DEFAULT_THRESHOLD_MS,
+    note: str | None = None,
+    within: int | None = None,
+) -> dict[str, Any]:
+    """Record a sample on an existing connection (avoids nested transactions)."""
+    if within is None:
+        within = 1 if sample_ms <= threshold_ms else 0
+    rid = db.execute(
+        conn,
+        """
+        INSERT INTO air_latency_board(session_id, gateway_id, sample_ms, threshold_ms, within_budget, note)
+        VALUES (?,?,?,?,?,?)
+        """,
+        (session_id, gateway_id, sample_ms, threshold_ms, within, note),
+    )
+    row = db.fetch_one(conn, "SELECT * FROM air_latency_board WHERE id=?", (rid,))
+    return db.row_to_dict(row) or {}
 
 
 def board_rows(limit: int = 60) -> list[dict[str, Any]]:

@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import json
 from dataclasses import dataclass
 from typing import Any
 
 from backend.fragrelay import db
 from backend.fragrelay.burst import bitmap
+from backend.fragrelay.coldfrag import store as cold_store
 from backend.fragrelay.mesh import sessions as mesh_sessions
 from backend.fragrelay.relay import promoter
 
@@ -43,7 +43,7 @@ def _version_row(conn, tag: str):
 
 def ingest_fragment(packet: FragmentPacket) -> dict[str, Any]:
     """Mainline fragment ingest with bitmap update and optional promotion."""
-    with db.transaction() as conn:
+    with db.transaction(immediate=True) as conn:
         gw = db.fetch_one(conn, "SELECT * FROM mesh_gateways WHERE gateway_code=?", (packet.gateway_code,))
         if not gw:
             raise ValueError(f"未知网关 {packet.gateway_code}")
@@ -80,11 +80,15 @@ def ingest_fragment(packet: FragmentPacket) -> dict[str, Any]:
                 {"seq_no": packet.seq_no, "existing_id": int(dup["id"])},
             )
             preview = rebuild_preview(conn, session_id)
+            snap = bitmap.session_verdict(conn, session_id)
             return {
                 "status": "duplicate",
                 "session_id": session_id,
                 "preview": preview,
-                "bitmap": bitmap.snapshot(conn, session_id),
+                "bitmap": snap,
+                "complete": bool(snap["is_complete"]),
+                "light": snap["light"],
+                "promoted": None,
             }
 
         if packet.total < 1:
@@ -108,7 +112,7 @@ def ingest_fragment(packet: FragmentPacket) -> dict[str, Any]:
         )
         bitmap.mark_received(conn, session_id, packet.seq_no, packet.total)
         preview = rebuild_preview(conn, session_id)
-        snap = bitmap.snapshot(conn, session_id)
+        snap = bitmap.session_verdict(conn, session_id)
         db.journal_event(
             conn,
             session_id,
@@ -117,8 +121,30 @@ def ingest_fragment(packet: FragmentPacket) -> dict[str, Any]:
         )
 
         promoted = None
-        if snap["is_complete"] and int(ver["is_promotable"]):
-            promoted = promoter.try_promote_session(conn, session_id)
+        if bool(snap["is_complete"]):
+            if int(ver["is_promotable"]):
+                promoted = promoter.try_promote_session(conn, session_id)
+            # The burst has no holes anymore, so any held draft is obsolete.
+            cold_store.clear_draft(conn, packet.session_key)
+        elif int(ver["is_promotable"]):
+            # Draft stays in cold storage until the hole is confirmed filled.
+            cold_store.upsert_draft(
+                conn,
+                session_key=packet.session_key,
+                gateway_code=packet.gateway_code,
+                missing=snap.get("missing", []),
+            )
+            db.journal_event(
+                conn,
+                session_id,
+                "draft_held_incomplete",
+                {
+                    "missing": snap.get("missing", []),
+                    "mask_full": snap.get("mask_full"),
+                    "ingress_count": snap.get("ingress_count"),
+                    "source": snap.get("source"),
+                },
+            )
 
         return {
             "status": "accepted",
@@ -126,6 +152,8 @@ def ingest_fragment(packet: FragmentPacket) -> dict[str, Any]:
             "fragment_id": frag_id,
             "preview": preview,
             "bitmap": snap,
+            "complete": bool(snap["is_complete"]),
+            "light": snap["light"],
             "promoted": promoted,
         }
 
@@ -139,18 +167,40 @@ def rebuild_preview(conn, session_id: int) -> dict[str, Any]:
         """,
         (session_id,),
     )
+    session = db.fetch_one(conn, "SELECT total_fragments FROM burst_sessions WHERE id=?", (session_id,))
+    total = int(session["total_fragments"]) if session else 0
+    snap = bitmap.session_verdict(conn, session_id)
+    is_complete = bool(snap and snap.get("is_complete"))
+    missing = list(snap.get("missing", [])) if snap else []
+
     parts: list[str] = []
     total_bytes = 0
+    seq_seen: list[int] = []
+    hole_markers: list[int] = []
+    cursor = 0
     for row in rows:
+        seq_no = int(row["seq_no"])
+        if seq_no >= total:
+            continue
+        # Leave a visible gap for any hole so the preview cannot present the
+        # burst as if the missing fragment had been collected.
+        while cursor < seq_no:
+            parts.append(f"⟦缺片 {cursor}⟧")
+            hole_markers.append(cursor)
+            cursor += 1
         chunk = base64.b64decode(row["payload_b64"].encode()).decode("utf-8", errors="replace")
         parts.append(chunk)
         total_bytes += len(chunk.encode())
+        seq_seen.append(seq_no)
+        cursor = seq_no + 1
+    while cursor < total:
+        parts.append(f"⟦缺片 {cursor}⟧")
+        hole_markers.append(cursor)
+        cursor += 1
+
     assembled = "".join(parts)
-    session = db.fetch_one(conn, "SELECT total_fragments FROM burst_sessions WHERE id=?", (session_id,))
-    total = int(session["total_fragments"]) if session else 0
-    snap = bitmap.snapshot(conn, session_id)
-    is_complete = bool(snap and snap.get("is_complete"))
     existing = db.fetch_one(conn, "SELECT id FROM reassembly_preview WHERE session_id=?", (session_id,))
+    last_seq = max(seq_seen) if seq_seen else None
     if existing:
         db.execute(
             conn,
@@ -159,7 +209,7 @@ def rebuild_preview(conn, session_id: int) -> dict[str, Any]:
             SET assembled_preview=?, preview_bytes=?, is_complete=?, last_seq=?, updated_at=datetime('now')
             WHERE session_id=?
             """,
-            (assembled, total_bytes, int(is_complete), len(rows) - 1 if rows else None, session_id),
+            (assembled, total_bytes, int(is_complete), last_seq, session_id),
         )
     else:
         db.execute(
@@ -168,15 +218,20 @@ def rebuild_preview(conn, session_id: int) -> dict[str, Any]:
             INSERT INTO reassembly_preview(session_id, assembled_preview, preview_bytes, is_complete, last_seq)
             VALUES (?,?,?,?,?)
             """,
-            (session_id, assembled, total_bytes, int(is_complete), len(rows) - 1 if rows else None),
+            (session_id, assembled, total_bytes, int(is_complete), last_seq),
         )
     return {
         "session_id": session_id,
         "text": assembled,
         "bytes": total_bytes,
-        "parts": len(rows),
+        "parts": len(seq_seen),
         "expected_total": total,
+        "missing": missing,
+        "hole_markers": hole_markers,
         "is_complete": is_complete,
+        # Same verdict string as the bitmap board and the formal registry.
+        "light": snap.get("light") if snap else "off",
+        "source": snap.get("source") if snap else None,
     }
 
 
@@ -214,15 +269,26 @@ def export_session_fragments(session_key: str) -> dict[str, Any]:
         sess = db.fetch_one(conn, "SELECT * FROM burst_sessions WHERE session_key=?", (session_key,))
         if not sess:
             raise ValueError("会话不存在")
+        sid = int(sess["id"])
+        preview = rebuild_preview(conn, sid)
         frags = db.fetch_all(
             conn,
             "SELECT seq_no, payload_b64, checksum_hex, received_at FROM fragment_ingress WHERE session_id=? ORDER BY seq_no",
-            (int(sess["id"]),),
+            (sid,),
         )
+        snap = bitmap.session_verdict(conn, sid)
         return {
             "session": db.row_to_dict(sess),
             "fragments": db.rows_to_dicts(frags),
-            "bitmap": bitmap.snapshot(conn, int(sess["id"])),
+            "bitmap": snap,
+            "preview": preview,
+            "verdict": {
+                "is_complete": snap["is_complete"],
+                "missing": snap.get("missing", []),
+                "light": snap["light"],
+                "promotion_permitted": snap["promotion_permitted"],
+                "source": snap["source"],
+            },
         }
 
 

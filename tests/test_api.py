@@ -1,3 +1,5 @@
+import base64
+import hashlib
 import os
 
 import pytest
@@ -5,6 +7,7 @@ from fastapi.testclient import TestClient
 
 from backend.fragrelay import db
 from backend.fragrelay.app import app
+from backend.fragrelay.burst import bitmap
 from backend.fragrelay.seed import bootstrap_database
 
 
@@ -38,11 +41,52 @@ def test_formal_list_after_seed(client):
     assert any(r["message_uid"] == "MSG-SEED-001" for r in rows)
 
 
-def test_cut_pending(client):
+def test_cut02_guard_wired(client):
     token = _login(client)
     res = client.post("/api/cuts/cut02", json={"probe": True}, headers={"Authorization": f"Bearer {token}"})
     assert res.status_code == 200
-    assert res.json()["status"] == "pending"
+    # Cut 02 is now wired: a probe without a session is rejected, never pending.
+    assert res.json()["status"] == "error"
+
+
+def test_cut02_guards_lying_bitmap(client):
+    token = _login(client)
+    headers = {"Authorization": f"Bearer {token}"}
+    session = "MSG-API-LIE"
+    texts = {0: "甲", 1: "乙", 3: "丁"}
+    for seq in (0, 1, 3):
+        raw = texts[seq].encode()
+        payload = base64.b64encode(raw).decode()
+        checksum = hashlib.sha256(str(seq).encode() + raw).hexdigest()
+        body = {
+            "session_key": session,
+            "seq_no": seq,
+            "total": 4,
+            "payload_b64": payload,
+            "checksum_hex": checksum,
+            "gateway_code": "GW-NORTH-01",
+            "version_tag": "mesh-burst-v3",
+        }
+        assert client.post("/api/burst/ingest", json=body, headers=headers).status_code == 200
+
+    # Paint the full mask behind the ingress rows to simulate a lying upstream.
+    with db.transaction() as conn:
+        sess = db.fetch_one(conn, "SELECT id FROM burst_sessions WHERE session_key=?", (session,))
+        sid = int(sess["id"])
+        for seq in range(4):
+            bitmap.mark_received(conn, sid, seq, 4)
+
+    res = client.post("/api/cuts/cut02", json={"session_key": session}, headers=headers)
+    body = res.json()
+    assert res.status_code == 200
+    assert body["status"] == "guarded"
+    assert body["mask_full"] is True
+    assert body["is_complete"] is False
+    assert body["missing"] == [2]
+    assert body["light"] == "off"
+    assert body["formal_delta"] == 0
+    verdict = client.get(f"/api/session/{session}/verdict", headers=headers).json()
+    assert verdict["light"] == "off"
 
 
 def test_console_snapshot(client):

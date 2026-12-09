@@ -106,9 +106,17 @@ def recent_fragments(authorization: str | None = Header(default=None)) -> list[d
 def preview_session(session_key: str, authorization: str | None = Header(default=None)) -> dict[str, Any]:
     auth.require_mesh_operator(_token(authorization))
     try:
-        return fragment.export_session_fragments(session_key)
+        data = fragment.export_session_fragments(session_key)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    data["verdict"] = {
+        "is_complete": data["bitmap"]["is_complete"],
+        "missing": data["bitmap"].get("missing", []),
+        "light": data["bitmap"]["light"],
+        "promotion_permitted": data["bitmap"]["promotion_permitted"],
+        "source": data["bitmap"]["source"],
+    }
+    return data
 
 
 @router.get("/bitmap/board")
@@ -120,16 +128,85 @@ def bitmap_board(authorization: str | None = Header(default=None)) -> list[dict[
         return bitmap.bitmap_summary_for_board(conn)
 
 
+@router.get("/session/{session_key}/verdict")
+def session_verdict(session_key: str, authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    """One same-source verdict shared by bitmap board, preview, and formal book."""
+    auth.require_mesh_operator(_token(authorization))
+    from backend.fragrelay import db
+
+    with db.transaction() as conn:
+        sess = db.fetch_one(conn, "SELECT * FROM burst_sessions WHERE session_key=?", (session_key,))
+        if not sess:
+            raise HTTPException(status_code=404, detail="会话不存在")
+        sid = int(sess["id"])
+        snap = bitmap.session_verdict(conn, sid)
+        formal_rows = db.fetch_all(
+            conn,
+            "SELECT id FROM formal_messages WHERE message_uid=?",
+            (sess["message_uid"],),
+        )
+        draft_rows = db.fetch_all(
+            conn,
+            "SELECT id FROM cold_fragments WHERE session_key=? AND reason=?",
+            (session_key, cold_store.DRAFT_REASON),
+        )
+        return {
+            "session_key": session_key,
+            "session_state": sess["state"],
+            "bitmap": snap,
+            "light": snap["light"],
+            "formal_count": len(formal_rows),
+            "draft_in_cold": len(draft_rows) > 0,
+            "promotion_permitted": snap["promotion_permitted"],
+            "source": snap["source"],
+        }
+
+
+@router.post("/session/{session_key}/recompute")
+def session_recompute(session_key: str, authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    """Rebuild the bitmap from ingress rows and report storm wall-clock cost."""
+    auth.require_mesh_operator(_token(authorization))
+    from backend.fragrelay import db
+
+    with db.transaction(immediate=True) as conn:
+        sess = db.fetch_one(conn, "SELECT * FROM burst_sessions WHERE session_key=?", (session_key,))
+        if not sess:
+            raise HTTPException(status_code=404, detail="会话不存在")
+        snap = bitmap.recompute_from_ingress(conn, int(sess["id"]), int(sess["total_fragments"]))
+        return {
+            "session_key": session_key,
+            "bitmap": snap,
+            "light": snap["light"],
+            "source": snap["source"],
+            "elapsed_ms": snap["elapsed_ms"],
+            "budget_ms": snap["budget_ms"],
+            "within_budget": snap["within_budget"],
+        }
+
+
 @router.get("/formal/messages")
 def formal_messages(authorization: str | None = Header(default=None)) -> list[dict[str, Any]]:
     auth.require_mesh_operator(_token(authorization))
-    return promoter.list_formal_messages()
+    from backend.fragrelay import db
+
+    rows = promoter.list_formal_messages()
+    with db.transaction() as conn:
+        for row in rows:
+            verdict = bitmap.session_verdict(conn, int(row["session_id"]))
+            row["light"] = verdict["light"]
+            row["source"] = verdict["source"]
+            row["bitmap_missing"] = verdict.get("missing", [])
+    return rows
 
 
 @router.get("/cold/list")
 def cold_list(authorization: str | None = Header(default=None)) -> dict[str, Any]:
     auth.require_mesh_operator(_token(authorization))
-    return {"items": cold_store.list_cold(), "summary": cold_store.cold_summary()}
+    return {
+        "items": cold_store.list_cold(),
+        "drafts": cold_store.list_drafts(),
+        "summary": cold_store.cold_summary(),
+    }
 
 
 @router.post("/cold/store")

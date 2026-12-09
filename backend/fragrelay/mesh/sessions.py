@@ -56,7 +56,7 @@ def list_open_sessions(limit: int = 40) -> list[dict[str, Any]]:
         out = []
         for row in rows:
             item = db.row_to_dict(row) or {}
-            item["bitmap"] = bitmap.snapshot(conn, int(row["id"]))
+            item["bitmap"] = bitmap.session_verdict(conn, int(row["id"]))
             out.append(item)
         return out
 

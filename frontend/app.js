@@ -14,11 +14,11 @@ function useApi(tokenRef) {
 
 const PAGE_META = [
   { id: 'login', title: '登录' },
-  { id: 'burst', title: '突发片投喂' },
-  { id: 'preview', title: '拼包预览' },
-  { id: 'formal', title: '正式报文册' },
-  { id: 'cold', title: '残片冷库' },
   { id: 'airperf', title: '空口时延板' },
+  { id: 'cold', title: '残片冷库' },
+  { id: 'formal', title: '正式报文册' },
+  { id: 'preview', title: '拼包预览' },
+  { id: 'burst', title: '突发片投喂' },
 ];
 
 
@@ -385,7 +385,7 @@ function fmtLatency_39(ms) {
 createApp({
   setup() {
     const token = ref(localStorage.getItem('fragrelay_token') || '');
-    const page = ref(token.value ? 'burst' : 'login');
+    const page = ref(token.value ? 'airperf' : 'login');
     const operator = ref(null);
     const error = ref('');
     const loading = ref(false);
@@ -424,7 +424,7 @@ createApp({
         token.value = data.token;
         localStorage.setItem('fragrelay_token', data.token);
         operator.value = data;
-        page.value = 'burst';
+        page.value = 'airperf';
         await refreshAll();
       } catch (e) {
         error.value = e.message;
@@ -449,7 +449,6 @@ createApp({
       openSessions.value = await api('/api/mesh/sessions/open');
       bitmapBoard.value = await api('/api/bitmap/board');
     }
-
     async function refreshFormal() {
       formalList.value = await api('/api/formal/messages');
     }
@@ -485,12 +484,22 @@ createApp({
 
     function bitmapLabel(bm) {
       if (!bm) return '—/—';
-      return (bm.received_count ?? 0) + '/' + (bm.total_fragments ?? 0);
+      return (bm.ingress_count ?? bm.received_count ?? 0) + '/' + (bm.total_fragments ?? 0);
     }
 
     function missingLabel(bm) {
       if (!bm || !Array.isArray(bm.missing) || !bm.missing.length) return '无';
       return bm.missing.join(',');
+    }
+
+    function lightClass(item) {
+      const on = item && (item.light ? item.light === 'green' : item.is_complete);
+      return on ? 'ok' : 'warn';
+    }
+
+    function lightText(item) {
+      const on = item && (item.light ? item.light === 'green' : item.is_complete);
+      return on ? '齐套' : '缺孔';
     }
 
     async function loadPreview() {
@@ -567,7 +576,7 @@ createApp({
       recentFrags, openSessions, bitmapBoard, formalList, coldData, airRows,
       previewKey, previewData, burstForm, navItems,
       doLogin, logout, submitBurst, refreshAll, loadPreview, PAGE_META,
-      previewAssembledText, bitmapLabel, missingLabel,
+      previewAssembledText, bitmapLabel, missingLabel, lightClass, lightText,
       fmtLatency_0, fmtLatency_1, fmtLatency_2,
     };
   },
@@ -636,6 +645,22 @@ createApp({
               </table>
             </div>
           </div>
+          <div class="card" style="grid-column:1/-1">
+            <h2>会话齐套判定（同源）</h2>
+            <table class="data">
+              <thead><tr><th>会话</th><th>网关呼号</th><th>位图</th><th>缺孔</th><th>齐套灯</th><th>判定源</th></tr></thead>
+              <tbody>
+                <tr v-for="s in bitmapBoard" :key="s.session_id">
+                  <td>{{ s.session_key }}</td>
+                  <td>{{ s.callsign }}</td>
+                  <td>{{ (s.ingress_count ?? s.received_count ?? 0) }}/{{ s.total_fragments }}</td>
+                  <td>{{ missingLabel(s) }}</td>
+                  <td><span :class="['tag', lightClass(s)]">{{ lightText(s) }}</span></td>
+                  <td class="sub">{{ s.source }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
         </section>
 
         <section v-if="page === 'preview' && token">
@@ -645,23 +670,29 @@ createApp({
             <input v-model="previewKey" />
             <button class="primary" @click="loadPreview">加载预览</button>
             <div v-if="previewData" style="margin-top:16px">
-              <p>位图齐套： <span :class="['tag', (previewData.bitmap && previewData.bitmap.is_complete) ? 'ok' : 'warn']">
-                {{ bitmapLabel(previewData.bitmap) }}
-              </span></p>
+              <p>
+                位图齐套：
+                <span :class="['tag', lightClass(previewData.verdict)]">
+                  {{ lightText(previewData.verdict) }} {{ bitmapLabel(previewData.bitmap) }}
+                </span>
+                <span class="sub" style="margin-left:8px">缺孔：{{ missingLabel(previewData.verdict) }}</span>
+              </p>
               <div class="bitmap-bar">{{ (previewData.bitmap && previewData.bitmap.mask_hex) || '—' }}</div>
-              <div class="preview-box">{{ previewAssembledText(previewData) }}</div>
+              <div class="preview-box">{{ (previewData.preview && previewData.preview.text) || previewAssembledText(previewData) }}</div>
+              <p class="sub" v-if="previewData.verdict">判定源 {{ previewData.verdict.source }}</p>
             </div>
           </div>
           <div class="card">
             <h2>开窗会话</h2>
             <table class="data">
-              <thead><tr><th>会话</th><th>网关呼号</th><th>位图</th><th>缺失</th></tr></thead>
+              <thead><tr><th>会话</th><th>网关呼号</th><th>位图</th><th>缺失</th><th>齐套灯</th></tr></thead>
               <tbody>
                 <tr v-for="s in openSessions" :key="s.id">
                   <td>{{ s.session_key }}</td>
                   <td>{{ s.callsign }}</td>
                   <td>{{ bitmapLabel(s.bitmap) }}</td>
                   <td>{{ missingLabel(s.bitmap) }}</td>
+                  <td><span :class="['tag', lightClass(s.bitmap)]">{{ lightText(s.bitmap) }}</span></td>
                 </tr>
               </tbody>
             </table>
@@ -671,12 +702,13 @@ createApp({
         <section v-if="page === 'formal' && token" class="card">
           <h2>正式报文册</h2>
           <table class="data">
-            <thead><tr><th>报文 UID</th><th>网关</th><th>字节</th><th>升册时间</th></tr></thead>
+            <thead><tr><th>报文 UID</th><th>网关</th><th>字节</th><th>齐套灯</th><th>升册时间</th></tr></thead>
             <tbody>
               <tr v-for="m in formalList" :key="m.id">
                 <td>{{ m.message_uid }}</td>
                 <td>{{ m.callsign }}</td>
                 <td>{{ m.body_bytes }}</td>
+                <td><span :class="['tag', lightClass(m)]">{{ lightText(m) }}</span></td>
                 <td>{{ m.promoted_at }}</td>
               </tr>
             </tbody>
@@ -688,7 +720,19 @@ createApp({
 
         <section v-if="page === 'cold' && token" class="card">
           <h2>残片冷库</h2>
-          <p>存量 {{ coldData.summary.total }} 片</p>
+          <p>存量 {{ coldData.summary.total }} 片 · 缺孔草稿 {{ coldData.summary.drafts || 0 }} 条</p>
+          <h3 style="font-size:0.95rem;color:var(--warn)">缺孔草稿（待补齐，不入正式册）</h3>
+          <table class="data">
+            <thead><tr><th>会话</th><th>网关</th><th>缺孔</th><th>状态</th></tr></thead>
+            <tbody>
+              <tr v-for="d in (coldData.drafts || [])" :key="'d'+d.id">
+                <td>{{ d.session_key }}</td><td>{{ d.gateway_code }}</td>
+                <td>{{ (d.missing || []).join(',') || '—' }}</td>
+                <td><span class="tag warn">草稿·冻结</span></td>
+              </tr>
+            </tbody>
+          </table>
+          <h3 style="font-size:0.95rem;margin-top:16px">残片</h3>
           <table class="data">
             <thead><tr><th>会话</th><th>序</th><th>网关</th><th>原因</th></tr></thead>
             <tbody>

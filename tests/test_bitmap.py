@@ -18,10 +18,17 @@ def test_mark_received_complete(fresh_db):
         )
         bitmap.ensure_bitmap(conn, sid, 4)
         for seq in range(4):
+            db.execute(
+                conn,
+                "INSERT INTO fragment_ingress(session_id, seq_no, payload_b64, payload_len, checksum_hex, source_gateway_id) "
+                "VALUES (?,?,?,?,?,?)",
+                (sid, seq, "eA==", 1, "00", gid),
+            )
             bitmap.mark_received(conn, sid, seq, 4)
         snap = bitmap.snapshot(conn, sid)
         assert snap["is_complete"]
         assert snap["missing"] == []
+        assert snap["source"] == bitmap.COMPLETENESS_SOURCE
 
 
 def test_missing_indices_partial(fresh_db):
@@ -38,4 +45,7 @@ def test_missing_indices_partial(fresh_db):
         bitmap.mark_received(conn, sid, 2, 3)
         snap = bitmap.snapshot(conn, sid)
         assert not snap["is_complete"]
-        assert snap["missing"] == [1]
+        # Snapshot reports the verified hole list; with no ingress rows every
+        # announced fragment is still a hole.
+        assert snap["missing"] == [0, 1, 2]
+        assert bitmap.missing_indices(bytes.fromhex(snap["mask_hex"]), 3) == [1]
